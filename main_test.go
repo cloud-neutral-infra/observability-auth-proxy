@@ -182,6 +182,7 @@ func TestHandleVerify_AuthenticatedXCSession(t *testing.T) {
 	defer mockAccounts.Close()
 
 	proxy := NewAuthProxy(mockAccounts.URL, "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
+	proxy.enableXCSessionSSO = true
 
 	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
 	req.Header.Set("X-Forwarded-Uri", "/d/overview")
@@ -341,9 +342,9 @@ func TestHandleLogin_AccountsMFATicketAndVerify(t *testing.T) {
 		t.Fatalf("expected stale grafana_session cookie to be cleared (MaxAge=-1)")
 	}
 
-	// Also verify obs_session injects headers even on /login so Grafana redirects /login -> /
+	// Also verify obs_session injects headers on dashboard routes
 	vReq := httptest.NewRequest(http.MethodGet, "/verify", nil)
-	vReq.Header.Set("X-Forwarded-Uri", "/login")
+	vReq.Header.Set("X-Forwarded-Uri", "/")
 	vReq.AddCookie(obsCookie)
 	vw := httptest.NewRecorder()
 	proxy.handleVerify(vw, vReq)
@@ -456,5 +457,64 @@ func TestHandleLogout(t *testing.T) {
 		if !cleared[expected] {
 			t.Errorf("expected cookie %q to be cleared (MaxAge=-1)", expected)
 		}
+	}
+	var loggedOutSet bool
+	for _, c := range resp.Cookies() {
+		if c.Name == "obs_logged_out" && c.Value == "1" {
+			loggedOutSet = true
+		}
+	}
+	if !loggedOutSet {
+		t.Errorf("expected obs_logged_out=1 cookie to be set")
+	}
+}
+
+func TestHandleVerify_XCSessionDisabledByDefaultAndLoginNeverInjectsHeaders(t *testing.T) {
+	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected call to upstream accounts service %s when ENABLE_XC_SESSION_SSO is disabled", r.URL.Path)
+	}))
+	defer mockAccounts.Close()
+
+	proxy := NewAuthProxy(mockAccounts.URL, "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
+
+	// 1. Default enableXCSessionSSO == false must NOT auto-login via xc_session cookie
+	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	req.Header.Set("X-Forwarded-Uri", "/")
+	req.Header.Set("Accept", "text/html")
+	req.AddCookie(&http.Cookie{Name: "xc_session", Value: "parent-domain-token"})
+	w := httptest.NewRecorder()
+
+	proxy.handleVerify(w, req)
+
+	if w.Result().StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 Found when ENABLE_XC_SESSION_SSO=false, got %d", w.Result().StatusCode)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("expected Location '/login', got %q", loc)
+	}
+
+	// 2. /login must NEVER inject X-WEBAUTH-USER even when a valid obs_session cookie is present
+	signedToken, err := proxy.signSession(SignedSessionPayload{
+		Email: "admin@svc.plus",
+		Name:  "admin",
+		Role:  "Admin",
+		Exp:   time.Now().Add(time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("failed to sign session: %v", err)
+	}
+
+	loginReq := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	loginReq.Header.Set("X-Forwarded-Uri", "/login")
+	loginReq.AddCookie(&http.Cookie{Name: "obs_session", Value: signedToken})
+	lw := httptest.NewRecorder()
+
+	proxy.handleVerify(lw, loginReq)
+
+	if lw.Result().StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for /login, got %d", lw.Result().StatusCode)
+	}
+	if u := lw.Header().Get("X-WEBAUTH-USER"); u != "" {
+		t.Fatalf("expected empty X-WEBAUTH-USER on /login, got %q", u)
 	}
 }

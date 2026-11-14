@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -36,18 +37,19 @@ type SignedSessionPayload struct {
 
 // AuthProxy handles Traefik ForwardAuth requests, direct /login authentication, and session management.
 type AuthProxy struct {
-	accountsURL   string
-	grafanaURL    string
-	loginURL      string
-	cacheTTL      time.Duration
-	negCacheTTL   time.Duration
-	cacheMu       sync.RWMutex
-	cache         map[string]CachedUser
-	grafanaSessMu sync.RWMutex
-	grafanaSess   map[string]CachedUser
-	httpClient    *http.Client
-	defaultRole   string
-	sessionSecret []byte
+	accountsURL        string
+	grafanaURL         string
+	loginURL           string
+	cacheTTL           time.Duration
+	negCacheTTL        time.Duration
+	cacheMu            sync.RWMutex
+	cache              map[string]CachedUser
+	grafanaSessMu      sync.RWMutex
+	grafanaSess        map[string]CachedUser
+	httpClient         *http.Client
+	defaultRole        string
+	sessionSecret      []byte
+	enableXCSessionSSO bool
 }
 
 // AccountsUser represents the user object returned by accounts.svc.plus.
@@ -110,8 +112,10 @@ func main() {
 	grafanaURL := strings.TrimRight(getEnv("GRAFANA_URL", "http://10.43.35.27:3000"), "/")
 	loginURL := getEnv("LOGIN_URL", "/login")
 	defaultRole := getEnv("DEFAULT_ROLE", "Viewer") // Viewer, Editor, Admin
+	enableXCSessionSSO := strings.EqualFold(getEnv("ENABLE_XC_SESSION_SSO", "false"), "true")
 
 	proxy := NewAuthProxy(accountsURL, grafanaURL, loginURL, defaultRole, 30*time.Second, 10*time.Second)
+	proxy.enableXCSessionSSO = enableXCSessionSSO
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", proxy.handleHealthz)
@@ -126,6 +130,7 @@ func main() {
 		"grafanaURL", grafanaURL,
 		"loginURL", loginURL,
 		"defaultRole", defaultRole,
+		"enableXCSessionSSO", enableXCSessionSSO,
 	)
 
 	if err := http.ListenAndServe(addr, mux); err != nil {
@@ -214,7 +219,7 @@ func (p *AuthProxy) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 			p.cacheMu.Unlock()
 
-			// Set obs_session cookie and clear any stale grafana_session cookie
+			// Set obs_session cookie and clear any stale grafana_session / logged-out markers
 			http.SetCookie(w, &http.Cookie{
 				Name:     "obs_session",
 				Value:    signedToken,
@@ -224,15 +229,8 @@ func (p *AuthProxy) handleLogin(w http.ResponseWriter, r *http.Request) {
 				Secure:   true,
 				SameSite: http.SameSiteLaxMode,
 			})
-			http.SetCookie(w, &http.Cookie{
-				Name:     "grafana_session",
-				Value:    "",
-				Path:     "/",
-				MaxAge:   -1,
-				HttpOnly: true,
-				Secure:   true,
-				SameSite: http.SameSiteLaxMode,
-			})
+			clearCookie(w, "grafana_session")
+			clearCookie(w, "obs_logged_out")
 
 			slog.Info("PROD accounts login succeeded via /login", "email", accUser.Email, "role", grafanaRole)
 			w.Header().Set("Content-Type", "application/json")
@@ -379,16 +377,9 @@ func (p *AuthProxy) forwardLoginToGrafana(w http.ResponseWriter, rawBody []byte)
 		http.SetCookie(w, cookie)
 	}
 	if resp.StatusCode == http.StatusOK {
-		// Clear obs_session if logging in via break-glass native session
-		http.SetCookie(w, &http.Cookie{
-			Name:     "obs_session",
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   true,
-			SameSite: http.SameSiteLaxMode,
-		})
+		// Clear obs_session and logged-out marker when logging in via break-glass native session
+		clearCookie(w, "obs_session")
+		clearCookie(w, "obs_logged_out")
 		slog.Info("Break-glass local Grafana login succeeded")
 	}
 
@@ -397,23 +388,52 @@ func (p *AuthProxy) forwardLoginToGrafana(w http.ResponseWriter, rawBody []byte)
 	_, _ = io.Copy(w, resp.Body)
 }
 
+func clearCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 func (p *AuthProxy) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("obs_session"); err == nil && cookie.Value != "" {
 		p.cacheMu.Lock()
 		delete(p.cache, p.hashToken(cookie.Value))
 		p.cacheMu.Unlock()
 	}
-	for _, name := range []string{"obs_session", "grafana_session", "grafana_session_expiry"} {
-		http.SetCookie(w, &http.Cookie{
-			Name:     name,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   true,
-			SameSite: http.SameSiteLaxMode,
-		})
+	if cookie, err := r.Cookie("grafana_session"); err == nil && cookie.Value != "" {
+		sessVal := strings.TrimSpace(cookie.Value)
+		p.grafanaSessMu.Lock()
+		delete(p.grafanaSess, p.hashToken(sessVal))
+		p.grafanaSessMu.Unlock()
+		if p.grafanaURL != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.grafanaURL+"/logout", nil); err == nil {
+				req.Header.Set("Cookie", fmt.Sprintf("grafana_session=%s", sessVal))
+				if resp, err := p.httpClient.Do(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}
+		}
 	}
+	for _, name := range []string{"obs_session", "grafana_session", "grafana_session_expiry"} {
+		clearCookie(w, name)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "obs_logged_out",
+		Value:    "1",
+		Path:     "/",
+		MaxAge:   86400 * 30,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
 	w.Header().Set("Location", "/login")
 	w.WriteHeader(http.StatusFound)
 }
@@ -424,13 +444,16 @@ func (p *AuthProxy) handleVerify(w http.ResponseWriter, r *http.Request) {
 		forwardedURI = r.URL.Query().Get("uri")
 	}
 
-	// Priority 1: Static/public assets and health endpoints always pass through without auth headers
+	// Priority 1: Login/logout pages, static/public assets, and health endpoints always pass through without auth headers.
+	// Keeping /login and /logout ahead of session checks ensures Grafana renders the login form instead of redirecting /login -> /.
 	if strings.HasPrefix(forwardedURI, "/static/") ||
 		strings.HasPrefix(forwardedURI, "/public/") ||
 		strings.HasPrefix(forwardedURI, "/avatar/") ||
 		strings.HasPrefix(forwardedURI, "/favicons/") ||
 		strings.HasPrefix(forwardedURI, "/api/health") ||
-		strings.HasPrefix(forwardedURI, "/healthz") {
+		strings.HasPrefix(forwardedURI, "/healthz") ||
+		strings.HasPrefix(forwardedURI, "/login") ||
+		strings.HasPrefix(forwardedURI, "/logout") {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -448,10 +471,16 @@ func (p *AuthProxy) handleVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Priority 3: Valid xc_session cookie (SSO from console.svc.plus / accounts.svc.plus) or Bearer token
+	// Priority 3: Opt-in xc_session SSO cookie (when ENABLE_XC_SESSION_SSO=true and not logged out) or explicit Bearer token
+	loggedOut := false
+	if cookie, err := r.Cookie("obs_logged_out"); err == nil && cookie.Value == "1" {
+		loggedOut = true
+	}
 	token := ""
-	if cookie, err := r.Cookie("xc_session"); err == nil && cookie.Value != "" {
-		token = strings.TrimSpace(cookie.Value)
+	if p.enableXCSessionSSO && !loggedOut {
+		if cookie, err := r.Cookie("xc_session"); err == nil && cookie.Value != "" {
+			token = strings.TrimSpace(cookie.Value)
+		}
 	}
 	if token == "" {
 		authHeader := r.Header.Get("Authorization")
@@ -475,13 +504,7 @@ func (p *AuthProxy) handleVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Priority 5: Login page passthrough (renders Grafana's login form when unauthenticated)
-	if strings.HasPrefix(forwardedURI, "/login") {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	// Priority 6: Unauthenticated request -> Redirect browser to /login or return 401 for API
+	// Priority 5: Unauthenticated request -> Redirect browser to /login or return 401 for API
 	p.redirectOrUnauthorized(w, r)
 }
 

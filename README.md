@@ -38,12 +38,11 @@ It seamlessly bridges the enterprise **PROD `accounts.svc.plus`** accounts & uni
 |   |               └── Fail  --> Step B: Break-glass proxy to GRAFANA_URL/login (Vault password)     |   |
 |   |                                                                                                 |   |
 |   | [GET /verify] ForwardAuth Priority:                                                             |   |
-|   |   1. Static / Health (/static/*, /public/*, /api/health) --> 200 OK (no headers)                |   |
+|   |   1. /login, /logout, /static/*, /public/*, /api/health  --> 200 OK (no headers)                |   |
 |   |   2. Signed Cookie obs_session                           --> 200 OK + X-WEBAUTH-* Headers       |   |
-|   |   3. Cookie xc_session / Bearer (30s/10s SHA-256 cache)  --> 200 OK + X-WEBAUTH-* Headers       |   |
+|   |   3. Opt-in xc_session (if ENABLE_XC_SESSION_SSO=true) / Bearer --> 200 OK + X-WEBAUTH-*       |   |
 |   |   4. Cookie grafana_session validated via GRAFANA_URL    --> 200 OK (Break-glass passthrough)   |   |
-|   |   5. GET /login                                          --> 200 OK (Native Grafana login form) |   |
-|   |   6. Unauthenticated Browser / API                       --> 302 to /login (or 401 JSON)        |   |
+|   |   5. Unauthenticated Browser / API                       --> 302 to /login (or 401 JSON)        |   |
 |   +---------------------------------------+---------------------------------------------------------+   |
 |                                           |                                                             |
 |              If 200 OK: Forward with      | X-WEBAUTH-USER: <email>                                     |
@@ -127,6 +126,7 @@ Environment variables recognized by `observability-auth-proxy`:
 | `GRAFANA_URL` | `http://10.43.35.27:3000` | Upstream Grafana service endpoint for session validation & break-glass login |
 | `LOGIN_URL` | `/login` | Default login redirect target for anonymous browser users |
 | `DEFAULT_ROLE` | `Viewer` | Default Grafana role assigned when upstream role/groups are unrecognized |
+| `ENABLE_XC_SESSION_SSO` | `false` | Opt-in parent-domain `.svc.plus` `xc_session` auto-login (`false` enforces explicit `/login`) |
 | `SESSION_SECRET` | Machine-ID derived | HMAC-SHA256 signing secret for `obs_session` cookie (optional override) |
 
 ---

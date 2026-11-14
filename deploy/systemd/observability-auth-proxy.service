@@ -14,6 +14,7 @@ Environment=ACCOUNTS_URL=https://accounts.svc.plus
 Environment=GRAFANA_URL=http://10.43.35.27:3000
 Environment=LOGIN_URL=/login
 Environment=DEFAULT_ROLE=Viewer
+Environment=ENABLE_XC_SESSION_SSO=false
 LimitNOFILE=65535
 
 [Install]
