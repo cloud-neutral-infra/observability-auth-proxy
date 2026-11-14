@@ -1,3 +1,26 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: observability-auth-proxy
+  namespace: ingress-sit
+spec:
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8088
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: observability-auth-proxy
+  namespace: ingress-sit
+subsets:
+  - addresses:
+      - ip: 5.189.172.69
+    ports:
+      - name: http
+        port: 8088
+---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
@@ -7,6 +30,12 @@ spec:
   entryPoints:
     - websecure
   routes:
+    - match: Host(`observability.svc.plus`) && ((Path(`/login`) && Method(`POST`)) || PathPrefix(`/logout`))
+      kind: Rule
+      priority: 100
+      services:
+        - name: observability-auth-proxy
+          port: 8088
     - match: Host(`observability.svc.plus`)
       kind: Rule
       priority: 50

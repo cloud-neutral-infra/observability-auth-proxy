@@ -6,7 +6,7 @@
 
 An ultra-lightweight, zero-external-dependency Go reverse authentication proxy designed for **Traefik `forwardAuth`** and **Grafana `[auth.proxy]`**.
 
-It seamlessly bridges the enterprise **PROD `accounts.svc.plus`** unified user session (`xc_session`) with self-hosted Grafana instances (`https://observability.svc.plus/`), **without requiring any code modifications to the production account system**.
+It seamlessly bridges the enterprise **PROD `accounts.svc.plus`** accounts & unified user session (`xc_session` SSO and direct `/login` credential verification via `obs_session`) with self-hosted Grafana instances (`https://observability.svc.plus/`), **without requiring any code modifications to the production account system**.
 
 ---
 
@@ -17,28 +17,33 @@ It seamlessly bridges the enterprise **PROD `accounts.svc.plus`** unified user s
                                     | Browser / Client                  |
                                     +-----------------+-----------------+
                                                       |
-                                     HTTPS Request    | (Cookie: xc_session)
+                                     HTTPS Request    | (Cookie: obs_session | xc_session | grafana_session)
                                                       v
 +-----------------------------------------------------+---------------------------------------------------+
 | Host: 5.189.172.69 (sit-k3s-v6)                                                                         |
 |                                                                                                         |
 |   +-------------------------------------------------------------------------------------------------+   |
-|   | Traefik Ingress (ingress-sit)                                                                   |   |
-|   | IngressRoute: observability-sso-routes (Priority: 50)                                           |   |
-|   | Middleware: observability-accounts-auth (ForwardAuth)                                           |   |
-|   +---------------------------------------+---------------------------------------------------------+   |
-|                                           |                                                             |
-|                         ForwardAuth check | (X-Forwarded-Uri, Cookie: xc_session)                       |
-|                                           v                                                             |
+|   | Traefik Ingress (ingress-sit) — IngressRoute: observability-sso-routes                          |   |
+|   |   • Route 1 (Priority 100): POST /login, GET|POST /logout  --> observability-auth-proxy:8088    |   |
+|   |   • Route 2 (Priority 50):  All other paths + ForwardAuth --> Grafana (observability-sit:3000)  |   |
+|   +---------------------------------------+-------------------------------+-------------------------+   |
+|                                           |                               |                             |
+|                                           | ForwardAuth (/verify)         | POST /login, /logout        |
+|                                           v                               v                             |
 |   +-------------------------------------------------------------------------------------------------+   |
-|   | observability-auth-proxy (systemd / port 8088, ~1.5MB RAM)                                      |   |
+|   | observability-auth-proxy (systemd / port 8088, ~1.5-6MB RAM)                                    |   |
 |   |                                                                                                 |   |
-|   | 1. /login or /static/* or /public/*  --> HTTP 200 OK (Break-glass Passthrough, No Auth Headers)|   |
-|   | 2. Cookie grafana_session present    --> HTTP 200 OK (Native Grafana Session Passthrough)      |   |
-|   | 3. In-memory SHA-256 Token Cache Hit --> HTTP 200 OK (Inject X-WEBAUTH-* Headers)              |   |
-|   | 4. Cache Miss                        --> Query accounts.svc.plus /api/auth/session              |   |
-|   |    ├── Valid                         --> Cache (30s) + Inject X-WEBAUTH-* + 200 OK              |   |
-|   |    └── Missing / Invalid             --> HTTP 302 Redirect to console.svc.plus/login            |   |
+|   | [POST /login] Step A: Verify against accounts.svc.plus (/api/auth/login + /api/auth/mfa/status) |   |
+|   |               ├── Valid --> Set HMAC-SHA256 obs_session cookie, return 200 {"redirectUrl":"/"}  |   |
+|   |               └── Fail  --> Step B: Break-glass proxy to GRAFANA_URL/login (Vault password)     |   |
+|   |                                                                                                 |   |
+|   | [GET /verify] ForwardAuth Priority:                                                             |   |
+|   |   1. Static / Health (/static/*, /public/*, /api/health) --> 200 OK (no headers)                |   |
+|   |   2. Signed Cookie obs_session                           --> 200 OK + X-WEBAUTH-* Headers       |   |
+|   |   3. Cookie xc_session / Bearer (30s/10s SHA-256 cache)  --> 200 OK + X-WEBAUTH-* Headers       |   |
+|   |   4. Cookie grafana_session validated via GRAFANA_URL    --> 200 OK (Break-glass passthrough)   |   |
+|   |   5. GET /login                                          --> 200 OK (Native Grafana login form) |   |
+|   |   6. Unauthenticated Browser / API                       --> 302 to /login (or 401 JSON)        |   |
 |   +---------------------------------------+---------------------------------------------------------+   |
 |                                           |                                                             |
 |              If 200 OK: Forward with      | X-WEBAUTH-USER: <email>                                     |
@@ -48,7 +53,7 @@ It seamlessly bridges the enterprise **PROD `accounts.svc.plus`** unified user s
 |   +-------------------------------------------------------------------------------------------------+   |
 |   | Grafana (observability-sit:3000)                                                                |   |
 |   | [auth.proxy] enabled = true                                                                     |   |
-|   | [auth]       disable_login_form = false  <-- Native admin login strictly preserved!            |   |
+|   | [auth]       disable_login_form = false  <-- Native admin & login form strictly preserved!      |   |
 |   +-------------------------------------------------------------------------------------------------+   |
 +---------------------------------------------------------------------------------------------------------+
 ```
@@ -58,19 +63,18 @@ It seamlessly bridges the enterprise **PROD `accounts.svc.plus`** unified user s
 ## ⚡ Key Highlights
 
 1. **Zero Production Changes**:
-   Reuses existing shared-root cookie `.svc.plus` (`xc_session`) and `GET /api/auth/session` contract on `https://accounts.svc.plus`.
-2. **Minimal Resource Usage**:
+   Reuses existing shared-root cookie `.svc.plus` (`xc_session`), `GET /api/auth/session`, and `POST /api/auth/login` (+ `GET /api/auth/mfa/status`) contracts on `https://accounts.svc.plus`.
+2. **Unified Login Form + SSO**:
+   - **SSO**: Team members already authenticated on `console.svc.plus` / `accounts.svc.plus` (`xc_session`) enter automatically.
+   - **Direct `/login` Form**: Users can sign in directly at `https://observability.svc.plus/login` with PROD `accounts.svc.plus` credentials (issuing a 7-day HMAC-SHA256 `obs_session` cookie).
+3. **Minimal Resource Usage**:
    Zero external CGO / dependencies (Go standard library only). Uses ~1.5MB to 15MB RSS memory.
-3. **Dual-Track Access & Break-Glass Guarantee**:
-   - **Track 1 (SSO)**: Team members authenticate via `accounts.svc.plus` / `console.svc.plus` automatically.
-   - **Track 2 (Break-glass Native Admin)**:
-     - Direct URL: `https://observability.svc.plus/login` displays the native Grafana password form.
-     - Local Port-Forward: `kubectl port-forward -n observability-sit svc/observability-observability-stack 3000:3000` connects directly to Grafana's HTTP port, completely bypassing DNS, Traefik, and ForwardAuth.
-4. **Intelligent In-Memory Caching**:
-   - Positive Session Cache: 30s TTL with SHA-256 token hashing (avoids high-frequency remote roundtrips to `accounts.svc.plus`).
-   - Negative Session Cache: 10s TTL to prevent DDoS or spamming upstream on invalid sessions.
-5. **Native Grafana Session Passthrough**:
-   Detects `grafana_session` cookie for users logged in via native credentials, preventing infinite redirect loops.
+4. **Dual-Track Break-Glass Guarantee**:
+   - **Browser Break-Glass**: Submitting Vault native `admin` credentials to `https://observability.svc.plus/login` automatically falls back to `GRAFANA_URL/login`.
+   - **Local Port-Forward**: `kubectl port-forward -n observability-sit svc/observability-observability-stack 3000:3000` connects directly to Grafana's HTTP port, completely bypassing DNS, Traefik, and ForwardAuth.
+5. **Validated Session Caching & Anti-Loop**:
+   - Positive/Negative SHA-256 session cache (`30s` / `10s`) for `xc_session`.
+   - Stale `grafana_session` cookies are actively verified against `GRAFANA_URL/api/user` instead of blindly passing through.
 
 ---
 
@@ -119,9 +123,11 @@ Environment variables recognized by `observability-auth-proxy`:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PORT` | `8088` | Port for the HTTP server to listen on |
-| `ACCOUNTS_URL` | `https://accounts.svc.plus` | Upstream account introspection service endpoint |
-| `LOGIN_URL` | `https://console.svc.plus/login?redirect=https://observability.svc.plus/` | Default login redirect target for anonymous users |
-| `DEFAULT_ROLE` | `Viewer` | Default Grafana role assigned when upstream role is unrecognized |
+| `ACCOUNTS_URL` | `https://accounts.svc.plus` | Upstream account login & session introspection service endpoint |
+| `GRAFANA_URL` | `http://10.43.35.27:3000` | Upstream Grafana service endpoint for session validation & break-glass login |
+| `LOGIN_URL` | `/login` | Default login redirect target for anonymous browser users |
+| `DEFAULT_ROLE` | `Viewer` | Default Grafana role assigned when upstream role/groups are unrecognized |
+| `SESSION_SECRET` | Machine-ID derived | HMAC-SHA256 signing secret for `obs_session` cookie (optional override) |
 
 ---
 

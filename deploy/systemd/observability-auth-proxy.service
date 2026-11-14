@@ -11,7 +11,8 @@ Restart=always
 RestartSec=5s
 Environment=PORT=8088
 Environment=ACCOUNTS_URL=https://accounts.svc.plus
-Environment=LOGIN_URL=https://console.svc.plus/login?redirect=https://observability.svc.plus/
+Environment=GRAFANA_URL=http://10.43.35.27:3000
+Environment=LOGIN_URL=/login
 Environment=DEFAULT_ROLE=Viewer
 LimitNOFILE=65535
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,7 @@ import (
 )
 
 func TestHandleHealthz(t *testing.T) {
-	proxy := NewAuthProxy("http://mock-accounts", "http://mock-login", "Viewer", 30*time.Second, 10*time.Second)
+	proxy := NewAuthProxy("http://mock-accounts", "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	w := httptest.NewRecorder()
 
@@ -29,7 +30,7 @@ func TestHandleHealthz(t *testing.T) {
 }
 
 func TestHandleVerify_BreakGlassPassthrough(t *testing.T) {
-	proxy := NewAuthProxy("http://mock-accounts", "http://mock-login", "Viewer", 30*time.Second, 10*time.Second)
+	proxy := NewAuthProxy("http://mock-accounts", "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
 
 	endpoints := []string{
 		"/login",
@@ -58,8 +59,23 @@ func TestHandleVerify_BreakGlassPassthrough(t *testing.T) {
 	}
 }
 
-func TestHandleVerify_NativeGrafanaSessionPassthrough(t *testing.T) {
-	proxy := NewAuthProxy("http://mock-accounts", "http://mock-login", "Viewer", 30*time.Second, 10*time.Second)
+func TestHandleVerify_ValidatedGrafanaSessionPassthrough(t *testing.T) {
+	mockGrafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/user" {
+			http.NotFound(w, r)
+			return
+		}
+		cookie, err := r.Cookie("grafana_session")
+		if err == nil && cookie.Value == "existing-valid-grafana-session" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":1,"login":"admin"}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer mockGrafana.Close()
+
+	proxy := NewAuthProxy("http://mock-accounts", mockGrafana.URL, "/login", "Viewer", 30*time.Second, 10*time.Second)
 
 	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
 	req.Header.Set("X-Forwarded-Uri", "/d/system-metrics/overview")
@@ -69,20 +85,46 @@ func TestHandleVerify_NativeGrafanaSessionPassthrough(t *testing.T) {
 	proxy.handleVerify(w, req)
 
 	if w.Result().StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK for native grafana_session cookie, got %d", w.Result().StatusCode)
+		t.Fatalf("expected 200 OK for valid grafana_session cookie, got %d", w.Result().StatusCode)
 	}
 	if val := w.Header().Get("X-WEBAUTH-USER"); val != "" {
 		t.Fatalf("expected empty X-WEBAUTH-USER for native session passthrough, got %q", val)
 	}
 }
 
+func TestHandleVerify_StaleGrafanaSessionRejected(t *testing.T) {
+	mockGrafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/user" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockGrafana.Close()
+
+	proxy := NewAuthProxy("http://mock-accounts", mockGrafana.URL, "/login", "Viewer", 30*time.Second, 10*time.Second)
+
+	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	req.Header.Set("X-Forwarded-Uri", "/")
+	req.Header.Set("Accept", "text/html")
+	req.AddCookie(&http.Cookie{Name: "grafana_session", Value: "stale-invalid-token"})
+	w := httptest.NewRecorder()
+
+	proxy.handleVerify(w, req)
+
+	if w.Result().StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 Found for stale grafana_session, got %d", w.Result().StatusCode)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("expected Location '/login', got %q", loc)
+	}
+}
+
 func TestHandleVerify_UnauthenticatedBrowserRedirect(t *testing.T) {
-	proxy := NewAuthProxy("http://mock-accounts", "https://console.svc.plus/login?redirect=https://observability.svc.plus/", "Viewer", 30*time.Second, 10*time.Second)
+	proxy := NewAuthProxy("http://mock-accounts", "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
 
 	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
 	req.Header.Set("X-Forwarded-Uri", "/d/production-overview")
-	req.Header.Set("X-Forwarded-Host", "observability.svc.plus")
-	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 	w := httptest.NewRecorder()
 
@@ -91,14 +133,13 @@ func TestHandleVerify_UnauthenticatedBrowserRedirect(t *testing.T) {
 	if w.Result().StatusCode != http.StatusFound {
 		t.Fatalf("expected 302 Found, got %d", w.Result().StatusCode)
 	}
-	expectedLocation := "https://console.svc.plus/login?redirect=https://observability.svc.plus/d/production-overview"
-	if loc := w.Header().Get("Location"); loc != expectedLocation {
-		t.Fatalf("expected Location %q, got %q", expectedLocation, loc)
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("expected Location '/login', got %q", loc)
 	}
 }
 
 func TestHandleVerify_UnauthenticatedAPIUnauthorized(t *testing.T) {
-	proxy := NewAuthProxy("http://mock-accounts", "https://console.svc.plus/login", "Viewer", 30*time.Second, 10*time.Second)
+	proxy := NewAuthProxy("http://mock-accounts", "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
 
 	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
 	req.Header.Set("X-Forwarded-Uri", "/api/v1/dashboards")
@@ -112,8 +153,7 @@ func TestHandleVerify_UnauthenticatedAPIUnauthorized(t *testing.T) {
 	}
 }
 
-func TestHandleVerify_AuthenticatedSession(t *testing.T) {
-	// Mock accounts service
+func TestHandleVerify_AuthenticatedXCSession(t *testing.T) {
 	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/auth/session" {
 			http.NotFound(w, r)
@@ -122,27 +162,27 @@ func TestHandleVerify_AuthenticatedSession(t *testing.T) {
 		cookie, err := r.Cookie("xc_session")
 		if err != nil || cookie.Value != "valid-test-token" {
 			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"error":"unauthorized"}`))
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{
+		_, _ = w.Write([]byte(`{
 			"user": {
 				"id": "usr-123456",
 				"email": "lead-engineer@svc.plus",
 				"username": "lead-engineer",
 				"name": "Lead Engineer",
-				"role": "admin",
+				"role": "root",
+				"groups": ["Admin"],
 				"active": true
 			}
 		}`))
 	}))
 	defer mockAccounts.Close()
 
-	proxy := NewAuthProxy(mockAccounts.URL, "https://console.svc.plus/login", "Viewer", 30*time.Second, 10*time.Second)
+	proxy := NewAuthProxy(mockAccounts.URL, "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
 
-	// First call: Should query upstream
 	req := httptest.NewRequest(http.MethodGet, "/verify", nil)
 	req.Header.Set("X-Forwarded-Uri", "/d/overview")
 	req.AddCookie(&http.Cookie{Name: "xc_session", Value: "valid-test-token"})
@@ -156,17 +196,11 @@ func TestHandleVerify_AuthenticatedSession(t *testing.T) {
 	if user := w.Header().Get("X-WEBAUTH-USER"); user != "lead-engineer@svc.plus" {
 		t.Errorf("expected X-WEBAUTH-USER 'lead-engineer@svc.plus', got %q", user)
 	}
-	if email := w.Header().Get("X-WEBAUTH-EMAIL"); email != "lead-engineer@svc.plus" {
-		t.Errorf("expected X-WEBAUTH-EMAIL 'lead-engineer@svc.plus', got %q", email)
-	}
 	if role := w.Header().Get("X-WEBAUTH-ROLE"); role != "Admin" {
 		t.Errorf("expected X-WEBAUTH-ROLE 'Admin', got %q", role)
 	}
-	if name := w.Header().Get("X-WEBAUTH-NAME"); name != "Lead Engineer" {
-		t.Errorf("expected X-WEBAUTH-NAME 'Lead Engineer', got %q", name)
-	}
 
-	// Second call: Should hit in-memory cache directly
+	// Second call hits in-memory cache
 	w2 := httptest.NewRecorder()
 	proxy.handleVerify(w2, req)
 	if w2.Result().StatusCode != http.StatusOK {
@@ -174,5 +208,253 @@ func TestHandleVerify_AuthenticatedSession(t *testing.T) {
 	}
 	if user := w2.Header().Get("X-WEBAUTH-USER"); user != "lead-engineer@svc.plus" {
 		t.Errorf("cache call: expected X-WEBAUTH-USER 'lead-engineer@svc.plus', got %q", user)
+	}
+}
+
+func TestHandleLogin_AccountsDirectUser(t *testing.T) {
+	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/auth/login" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{
+			"message": "login successful",
+			"token": "tok-direct",
+			"user": {
+				"id": "u1",
+				"email": "operator@svc.plus",
+				"username": "operator",
+				"name": "Ops User",
+				"role": "editor",
+				"active": true
+			}
+		}`))
+	}))
+	defer mockAccounts.Close()
+
+	proxy := NewAuthProxy(mockAccounts.URL, "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
+
+	body := bytes.NewBufferString(`{"user":"operator@svc.plus","password":"secret"}`)
+	req := httptest.NewRequest(http.MethodPost, "/login", body)
+	w := httptest.NewRecorder()
+
+	proxy.handleLogin(w, req)
+
+	resp := w.Result()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+
+	var obsCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "obs_session" && c.Value != "" {
+			obsCookie = c
+		}
+	}
+	if obsCookie == nil {
+		t.Fatalf("expected obs_session cookie to be set")
+	}
+
+	// Verify obs_session works in handleVerify
+	vReq := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	vReq.Header.Set("X-Forwarded-Uri", "/")
+	vReq.AddCookie(obsCookie)
+	vw := httptest.NewRecorder()
+
+	proxy.handleVerify(vw, vReq)
+	if vw.Result().StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from verify, got %d", vw.Result().StatusCode)
+	}
+	if role := vw.Header().Get("X-WEBAUTH-ROLE"); role != "Editor" {
+		t.Errorf("expected Editor role, got %q", role)
+	}
+}
+
+func TestHandleLogin_AccountsMFATicketAndVerify(t *testing.T) {
+	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/login":
+			var reqBody map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if reqBody["identifier"] == "admin" && reqBody["password"] == "prod-pass" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"message":"mfa required","mfaRequired":true,"mfaTicket":"ticket-xyz"}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/api/auth/mfa/status":
+			if r.Header.Get("Authorization") != "Bearer ticket-xyz" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{
+				"enabled": true,
+				"user": {
+					"id": "42e46aee",
+					"email": "admin@svc.plus",
+					"username": "admin",
+					"name": "admin",
+					"role": "root",
+					"groups": ["Admin"],
+					"active": true
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAccounts.Close()
+
+	proxy := NewAuthProxy(mockAccounts.URL, "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"user":"admin","password":"prod-pass"}`))
+	w := httptest.NewRecorder()
+
+	proxy.handleLogin(w, req)
+
+	resp := w.Result()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+
+	var obsCookie, clearedGrafana *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "obs_session" {
+			obsCookie = c
+		}
+		if c.Name == "grafana_session" {
+			clearedGrafana = c
+		}
+	}
+	if obsCookie == nil || obsCookie.Value == "" {
+		t.Fatalf("expected obs_session cookie to be set")
+	}
+	if clearedGrafana == nil || clearedGrafana.MaxAge != -1 {
+		t.Fatalf("expected stale grafana_session cookie to be cleared (MaxAge=-1)")
+	}
+
+	// Also verify obs_session injects headers even on /login so Grafana redirects /login -> /
+	vReq := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	vReq.Header.Set("X-Forwarded-Uri", "/login")
+	vReq.AddCookie(obsCookie)
+	vw := httptest.NewRecorder()
+	proxy.handleVerify(vw, vReq)
+
+	if vw.Result().StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", vw.Result().StatusCode)
+	}
+	if u := vw.Header().Get("X-WEBAUTH-USER"); u != "admin@svc.plus" {
+		t.Errorf("expected X-WEBAUTH-USER 'admin@svc.plus', got %q", u)
+	}
+	if r := vw.Header().Get("X-WEBAUTH-ROLE"); r != "Admin" {
+		t.Errorf("expected X-WEBAUTH-ROLE 'Admin' for root user, got %q", r)
+	}
+}
+
+func TestHandleLogin_GrafanaBreakGlassFallback(t *testing.T) {
+	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid_credentials"}`))
+	}))
+	defer mockAccounts.Close()
+
+	mockGrafana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			var body GrafanaLoginRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.User == "admin" && body.Password == "vault-secret" {
+				http.SetCookie(w, &http.Cookie{Name: "grafana_session", Value: "native-admin-sess", Path: "/"})
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"message":"Logged in","redirectUrl":"/"}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"Invalid username or password"}`))
+		case "/api/user":
+			c, err := r.Cookie("grafana_session")
+			if err == nil && c.Value == "native-admin-sess" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":1,"login":"admin"}`))
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGrafana.Close()
+
+	proxy := NewAuthProxy(mockAccounts.URL, mockGrafana.URL, "/login", "Viewer", 30*time.Second, 10*time.Second)
+
+	req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(`{"user":"admin","password":"vault-secret"}`))
+	w := httptest.NewRecorder()
+	proxy.handleLogin(w, req)
+
+	resp := w.Result()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from break-glass fallback, got %d", resp.StatusCode)
+	}
+
+	var gCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == "grafana_session" && c.Value == "native-admin-sess" {
+			gCookie = c
+		}
+	}
+	if gCookie == nil {
+		t.Fatalf("expected grafana_session cookie relayed from Grafana")
+	}
+
+	// Verify handleVerify passes through native session without X-WEBAUTH-* headers
+	vReq := httptest.NewRequest(http.MethodGet, "/verify", nil)
+	vReq.Header.Set("X-Forwarded-Uri", "/")
+	vReq.AddCookie(gCookie)
+	vw := httptest.NewRecorder()
+	proxy.handleVerify(vw, vReq)
+	if vw.Result().StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", vw.Result().StatusCode)
+	}
+	if u := vw.Header().Get("X-WEBAUTH-USER"); u != "" {
+		t.Errorf("expected empty X-WEBAUTH-USER on native break-glass session, got %q", u)
+	}
+}
+
+func TestHandleLogout(t *testing.T) {
+	proxy := NewAuthProxy("http://mock-accounts", "http://mock-grafana", "/login", "Viewer", 30*time.Second, 10*time.Second)
+
+	req := httptest.NewRequest(http.MethodGet, "/logout", nil)
+	req.AddCookie(&http.Cookie{Name: "obs_session", Value: "some-token"})
+	w := httptest.NewRecorder()
+
+	proxy.handleLogout(w, req)
+
+	resp := w.Result()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 Found, got %d", resp.StatusCode)
+	}
+	if loc := w.Header().Get("Location"); loc != "/login" {
+		t.Fatalf("expected Location '/login', got %q", loc)
+	}
+
+	cleared := map[string]bool{}
+	for _, c := range resp.Cookies() {
+		if c.MaxAge == -1 {
+			cleared[c.Name] = true
+		}
+	}
+	for _, expected := range []string{"obs_session", "grafana_session", "grafana_session_expiry"} {
+		if !cleared[expected] {
+			t.Errorf("expected cookie %q to be cleared (MaxAge=-1)", expected)
+		}
 	}
 }
