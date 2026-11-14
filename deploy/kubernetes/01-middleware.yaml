@@ -1,0 +1,16 @@
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: observability-accounts-auth
+  namespace: ingress-sit
+spec:
+  forwardAuth:
+    address: http://5.189.172.69:8088/verify
+    trustForwardHeader: true
+    preserveLocationHeader: true
+    maxResponseBodySize: 65536
+    authResponseHeaders:
+      - X-WEBAUTH-USER
+      - X-WEBAUTH-EMAIL
+      - X-WEBAUTH-ROLE
+      - X-WEBAUTH-NAME

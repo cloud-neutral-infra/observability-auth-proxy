@@ -1,0 +1,19 @@
+[Unit]
+Description=ForwardAuth Proxy for Grafana SSO with PROD accounts.svc.plus
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/local/bin/observability-auth-proxy
+Restart=always
+RestartSec=5s
+Environment=PORT=8088
+Environment=ACCOUNTS_URL=https://accounts.svc.plus
+Environment=LOGIN_URL=https://console.svc.plus/login?redirect=https://observability.svc.plus/
+Environment=DEFAULT_ROLE=Viewer
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

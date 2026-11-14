@@ -1,0 +1,20 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: observability-sso-routes
+  namespace: ingress-sit
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`observability.svc.plus`)
+      kind: Rule
+      priority: 50
+      middlewares:
+        - name: observability-accounts-auth
+      services:
+        - name: observability-observability-stack
+          namespace: observability-sit
+          port: 3000
+  tls:
+    secretName: shared-observability-tls

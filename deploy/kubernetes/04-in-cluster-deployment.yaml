@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: observability-auth-proxy
+  namespace: ingress-sit
+  labels:
+    app.kubernetes.io/name: observability-auth-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: observability-auth-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: observability-auth-proxy
+    spec:
+      containers:
+        - name: proxy
+          image: ghcr.io/ai-workspace-infra/observability-auth-proxy:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "8088"
+            - name: ACCOUNTS_URL
+              value: "https://accounts.svc.plus"
+            - name: LOGIN_URL
+              value: "https://console.svc.plus/login?redirect=https://observability.svc.plus/"
+            - name: DEFAULT_ROLE
+              value: "Viewer"
+          ports:
+            - containerPort: 8088
+              name: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observability-auth-proxy
+  namespace: ingress-sit
+  labels:
+    app.kubernetes.io/name: observability-auth-proxy
+spec:
+  ports:
+    - name: http
+      port: 8088
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: observability-auth-proxy
