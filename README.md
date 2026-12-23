@@ -181,3 +181,9 @@ make build-local
 ## 📄 License
 
 Internal infrastructure component of **ai-workspace-infra**. All rights reserved.
+
+## License
+
+`LicenseRef-MITNC-1.0`
+
+- Supplemental addendum: [LICENSE-MITNC-1.0](LICENSE-MITNC-1.0) (NO CLAUDE License / `MITNC-1.0`, referencing <https://github.com/the-shop/mitnc>; applies to Cloud Neutral Infra original works and modifications only while preserving upstream/third-party notices).
